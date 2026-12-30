@@ -99,6 +99,100 @@ class ShellTests(Offline):
         self.assertEqual(body, {"content": wn._FAILED, "spt": FAKE, "contentType": 1})
         self.assertNotIn("do not transmit", str(self.notes))
 
+    def test_failures_only_preview_skips_success_and_short_error(self):
+        self.cell("wn.preview(2, failures_only=True)")
+        self.notes.clear()
+        self.cell("advance_demo(3)")
+        self.cell("advance_demo(1)\nraise ValueError('short')")
+        self.assertFalse(self.notes)
+        self.cell("advance_demo(2)\nraise ValueError('long')")
+        self.assertEqual(self.notes, ["本地预览 " + wn._FAILED])
+        self.credential.assert_not_called()
+        self.client.assert_not_called()
+
+    def test_failures_only_persists_until_reconfigured(self):
+        self.cell("wn.enable(2, failures_only=True)")
+        self.cell("advance_demo(3)")
+        self.cell("advance_demo(2)\nraise KeyboardInterrupt")
+        self.client.assert_not_called()
+        self.cell("advance_demo(2)\nraise RuntimeError('local')")
+        self.cell("advance_demo(3)")
+        self.cell("advance_demo(2)\nraise ValueError('local')")
+        self.cell("wn.enable(2)")
+        self.cell("advance_demo(2)")
+        sent = [json.loads(call.args[2])['content'] for call in self.conn.request.call_args_list]
+        self.assertEqual(sent, [wn._FAILED, wn._FAILED, wn._DONE])
+
+    def test_once_consumed_by_short_cancelled_or_filtered_cell(self):
+        for source in ("advance_demo(1)", "advance_demo(2)",
+                       "advance_demo(2)\nraise KeyboardInterrupt",
+                       "advance_demo(2)\nraise SystemExit", "1 +"):
+            with self.subTest(source=source):
+                self.cell("wn.enable(2, failures_only=True, once=True)")
+                self.assertTrue(wn._active.enabled)
+                self.cell(source)
+                self.assertFalse(wn._active.enabled)
+                self.assertFalse(wn._active.once)
+                self.cell("advance_demo(2)\nraise RuntimeError('local')")
+                self.assertEqual(self.notes[-1], "本地预览 " + wn._FAILED)
+        self.client.assert_not_called()
+
+    def test_once_ignores_blank_silent_and_nested_executions(self):
+        self.cell("wn.enable(2, once=True)")
+        self.cell("   ")
+        self.cell("advance_demo(3)", silent=True)
+        self.assertTrue(wn._active.enabled)
+        self.cell("get_ipython().run_cell('advance_demo(3)')\nadvance_demo(1)")
+        self.assertFalse(wn._active.enabled)
+        self.cell("advance_demo(3)")
+        self.conn.request.assert_called_once()
+        self.assertEqual(json.loads(self.conn.request.call_args.args[2])['content'], wn._DONE)
+        self.assertEqual(self.notes[-1], "本地预览 " + wn._DONE)
+
+    def test_once_failure_disarms_before_request(self):
+        self.cell("wn.enable(1, failures_only=True, once=True)")
+        states = []
+        self.conn.request.side_effect = lambda *args: states.append(wn._active.enabled)
+        failed = self.cell("advance_demo(1)\nraise RuntimeError('sensitive example')")
+        self.assertFalse(failed.success)
+        self.cell("advance_demo(2)\nraise RuntimeError('another failure')")
+        self.assertEqual(states, [False])
+        body = json.loads(self.conn.request.call_args.args[2])
+        self.assertEqual(body, {"spt": FAKE, "contentType": 1, "content": wn._FAILED})
+        self.assertNotIn("sensitive example", str(self.notes))
+
+    def test_once_unconfirmed_does_not_retry(self):
+        self.cell("wn.enable(2, once=True)")
+        self.resp.status = 503
+        self.cell("advance_demo(2)")
+        self.assertFalse(wn._active.enabled)
+        self.assertIn("未确认受理", self.notes[-1])
+        self.cell("advance_demo(2)")
+        self.conn.request.assert_called_once()
+
+    def test_bad_flags_fail_closed(self):
+        for flag in (1, 0, None, 'False', [], {}):
+            for name in ("once", "failures_only"):
+                with self.subTest(name=name, flag=flag):
+                    wn.enable(1, once=True)
+                    with self.assertRaises(ValueError):
+                        wn.enable(1, **{name: flag})
+                    self.assertFalse(wn._active.enabled)
+                    self.assertFalse(wn._active.once)
+        self.client.assert_not_called()
+
+    def test_manual_test_or_preview_supersedes_pending_once(self):
+        self.cell("wn.enable(1, once=True)")
+        self.cell("wn.preview(1)")
+        self.cell("advance_demo(1)")
+        self.client.assert_not_called()
+        self.cell("wn.enable(1, once=True)")
+        self.cell("wn.test()")
+        self.cell("advance_demo(1)")
+        self.conn.request.assert_called_once()
+        self.assertFalse(wn._active.once)
+        self.assertEqual(json.loads(self.conn.request.call_args.args[2])['content'], wn._TEST)
+
     def test_control_cells_and_manual_test(self):
         self.cell("advance_demo(99)\nwn.test()")
         self.assertFalse(wn._active.enabled)

@@ -87,10 +87,13 @@ class _Watcher:
         self.shell = shell
         self.seconds = 60
         self.enabled = False
+        self.failures_only = False
+        self.once = False
         self.starts = []
 
     def pause(self):
         self.enabled = False
+        self.once = False
         # Ignore cells during which the mode changed, even if nested.
         self.starts[:] = [None] * len(self.starts)
 
@@ -108,13 +111,22 @@ class _Watcher:
             if not raw or raw.isspace():
                 return
         start = self.starts.pop()
-        if start is None or result is None or monotonic() - start < self.seconds:
+        if start is None:
+            return
+        # A single-cell watch expires even if no message qualifies, or delivery fails.
+        deliver = self.enabled
+        if self.once:
+            self.pause()
+            _note("单次监听已结束，后续单元仅本地预览。")
+        if result is None or monotonic() - start < self.seconds:
+            return
+        if self.failures_only and result.success:
             return
         errors = (result.error_before_exec, result.error_in_exec)
         if any(isinstance(exc, _CANCEL) for exc in errors):
             return
         text = _DONE if result.success else _FAILED
-        if not self.enabled:
+        if not deliver:
             _note("本地预览 " + text)
         elif _send(text):
             _note("接口已受理 " + text)
@@ -130,18 +142,26 @@ def _paused():
     return _active
 
 
-def _configure(seconds):
+def _configure(seconds, failures_only, once=False):
     watcher = _paused()
     if type(seconds) is not int or seconds < 1:
         raise ValueError("请用正整数指定秒数")
+    if type(failures_only) is not bool or type(once) is not bool:
+        raise ValueError("failures_only 和 once 只能用 True 或 False")
     watcher.seconds = seconds
+    watcher.failures_only = failures_only
     return watcher
 
 
-def preview(seconds=60):
-    """Disable delivery and preview long-cell notifications locally."""
-    _configure(seconds)
-    _note(f"本地预览，阈值 {seconds} 秒。")
+def _policy(watcher):
+    mode = "只报失败" if watcher.failures_only else "完成或失败"
+    return f"阈值 {watcher.seconds} 秒，{mode}。"
+
+
+def preview(seconds=60, *, failures_only=False):
+    """Disable delivery and preview matching long cells locally."""
+    watcher = _configure(seconds, failures_only)
+    _note("本地预览，" + _policy(watcher))
 
 
 def test():
@@ -153,16 +173,18 @@ def test():
         _note("未确认测试受理。请检查本地配置和网络，当前为本地预览。")
 
 
-def enable(seconds=60):
-    """Explicitly enable real notifications for subsequent cells."""
-    watcher = _configure(seconds)
+def enable(seconds=60, *, failures_only=False, once=False):
+    """Enable real notifications. With once=True, watch only the next outer cell."""
+    watcher = _configure(seconds, failures_only, once)
     try:
         _read_spt()
     except Exception:
         _note("请检查本地配置，当前为本地预览。")
         return
+    watcher.once = once
     watcher.enabled = True
-    _note(f"已开启手机提醒，阈值 {seconds} 秒。")
+    scope = "仅下一格" if once else "后续单元"
+    _note(f"已开启手机提醒，{scope}，" + _policy(watcher))
 
 
 def load_ipython_extension(ipython):
